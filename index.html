@@ -8,7 +8,7 @@
     body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
     textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
     button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    #draft { white-space: pre-wrap; overflow-wrap: anywhere; }
   </style>
 </head>
 <body>
@@ -18,18 +18,85 @@
     <textarea id="message" rows="4"></textarea>
     <button type="submit">Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+  <p id="status" role="status"></p>
+  <dl id="result" hidden>
+    <dt>Тема</dt>
+    <dd id="topic"></dd>
+    <dt>Черновик ответа</dt>
+    <dd id="draft"></dd>
+  </dl>
   <script type="module">
     const form = document.querySelector("form");
+    const message = document.querySelector("#message");
+    const status = document.querySelector("#status");
     const result = document.querySelector("#result");
+    const topic = document.querySelector("#topic");
+    const draft = document.querySelector("#draft");
+    const topicLabels = new Map([
+      ["delivery", "Доставка"],
+      ["pricing", "Стоимость"],
+      ["other", "Другое"],
+    ]);
+    const invalidInput = "Введите текст заявки.";
+    const unexpectedResponse = "Сервис вернул неожиданный ответ. Попробуйте ещё раз.";
+    let latestRequestId = 0;
+
+    function clearResult() {
+      result.hidden = true;
+      topic.textContent = "";
+      draft.textContent = "";
+    }
+
+    message.addEventListener("input", () => {
+      latestRequestId += 1;
+      clearResult();
+      status.textContent = "";
+    });
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      const requestId = ++latestRequestId;
+      const text = message.value;
+      clearResult();
+      if (!text.trim()) {
+        status.textContent = invalidInput;
+        message.focus();
+        return;
+      }
+
+      status.textContent = "Разбираем заявку…";
+      let reply;
+      try {
+        reply = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+      } catch {
+        if (requestId === latestRequestId) {
+          status.textContent = "Не удалось связаться с сервисом. Проверьте соединение и попробуйте ещё раз.";
+        }
+        return;
+      }
+
+      if (requestId !== latestRequestId) return;
+      const data = await reply.json().catch(() => null);
+      if (requestId !== latestRequestId) return;
+
+      if (reply.status === 400 && data?.status === "invalid_input") {
+        status.textContent = invalidInput;
+      } else if (reply.status === 200 && data?.status === "manual_review" &&
+                 data.topic === null && data.draft === null) {
+        status.textContent = "Заявку нужно разобрать вручную.";
+      } else if (reply.status === 200 && data?.status === "ready" &&
+                 topicLabels.has(data.topic) && typeof data.draft === "string" && data.draft.trim()) {
+        topic.textContent = topicLabels.get(data.topic);
+        draft.textContent = data.draft;
+        result.hidden = false;
+        status.textContent = "Заявка разобрана.";
+      } else {
+        status.textContent = unexpectedResponse;
+      }
     });
   </script>
 </body>
