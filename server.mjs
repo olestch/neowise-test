@@ -49,11 +49,16 @@ function parseModelResult(output) {
 
 async function classifyWithTimeout(classifyText, text) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), modelTimeoutMs);
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      resolve(null);
+      controller.abort();
+    }, modelTimeoutMs);
+  });
 
   try {
-    const output = await classifyText(text, { signal: controller.signal });
-    return controller.signal.aborted ? null : output;
+    return await Promise.race([classifyText(text, { signal: controller.signal }), timeout]);
   } catch {
     return null;
   } finally {

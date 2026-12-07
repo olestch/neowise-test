@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { after, before, test } from "node:test";
+import { after, before, describe, test } from "node:test";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { classify } from "../mock-ai.mjs";
 import { createTriageServer } from "../server.mjs";
 
@@ -34,51 +35,84 @@ async function postBody(body, target = server) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
+    signal: AbortSignal.timeout(5_000),
   });
   return { status: response.status, body: await response.json() };
 }
 
-before(() => listen(server));
-after(() => close(server));
+describe("triage API with the original mock", () => {
+  before(() => listen(server));
+  after(() => close(server));
 
-for (const [topic, text] of [
-  ["delivery", "Когда будет доставка?"],
-  ["pricing", "Какая стоимость услуги?"],
-  ["other", "Нужна помощь с аккаунтом."],
-]) {
-  test(`returns a ready draft for ${topic}`, async () => {
-    assert.deepEqual(await postBody(JSON.stringify({ text })), {
-      status: 200,
-      body: { status: "ready", topic, draft: readyDraft },
+  for (const [topic, text] of [
+    ["delivery", "Когда будет доставка?"],
+    ["pricing", "Какая стоимость услуги?"],
+    ["other", "Нужна помощь с аккаунтом."],
+  ]) {
+    test(`returns a ready draft for ${topic}`, async () => {
+      assert.deepEqual(await postBody(JSON.stringify({ text })), {
+        status: 200,
+        body: { status: "ready", topic, draft: readyDraft },
+      });
     });
-  });
-}
+  }
 
-for (const [scenario, body] of [
-  ["empty text", '{"text":""}'],
-  ["whitespace-only text", JSON.stringify({ text: " \t\n " })],
-  ["missing text", "{}"],
-  ["non-string text", '{"text":42}'],
-  ["malformed JSON", '{"text":'],
-  ["null payload", "null"],
-]) {
-  test(`rejects ${scenario}`, async () => {
-    assert.deepEqual(await postBody(body), { status: 400, body: { status: "invalid_input" } });
-  });
-}
-
-for (const marker of ["[error]", "[bad-json]", "[bad-topic]", "[empty-draft]"]) {
-  test(`returns manual review for ${marker}`, async () => {
-    assert.deepEqual(await postBody(JSON.stringify({ text: marker })), {
-      status: 200,
-      body: manualReview,
+  for (const [scenario, body] of [
+    ["empty text", '{"text":""}'],
+    ["whitespace-only text", JSON.stringify({ text: " \t\n " })],
+    ["missing text", "{}"],
+    ["non-string text", '{"text":42}'],
+    ["malformed JSON", '{"text":'],
+    ["null payload", "null"],
+  ]) {
+    test(`rejects ${scenario}`, async () => {
+      assert.deepEqual(await postBody(body), { status: 400, body: { status: "invalid_input" } });
     });
-  });
-}
+  }
 
-test("aborts the mock delay and returns manual review for [timeout]", async () => {
-  assert.deepEqual(await postBody('{"text":"[timeout]"}'), { status: 200, body: manualReview });
-  assert.equal(timeoutError?.name, "AbortError");
+  for (const marker of ["[error]", "[bad-json]", "[bad-topic]", "[empty-draft]"]) {
+    test(`returns manual review for ${marker}`, async () => {
+      assert.deepEqual(await postBody(JSON.stringify({ text: marker })), {
+        status: 200,
+        body: manualReview,
+      });
+    });
+  }
+
+  test("aborts the mock delay and returns manual review for [timeout]", async () => {
+    assert.deepEqual(await postBody('{"text":"[timeout]"}'), { status: 200, body: manualReview });
+    assert.equal(timeoutError?.name, "AbortError");
+  });
+});
+
+test("returns manual review while a classifier that ignores abort is still pending", async (t) => {
+  let rejectClassification;
+  const pending = new Promise((_, reject) => {
+    rejectClassification = reject;
+  });
+  const customServer = createTriageServer(() => pending);
+  await listen(customServer);
+  t.after(() => close(customServer));
+
+  assert.deepEqual(await postBody('{"text":"pending"}', customServer), {
+    status: 200,
+    body: manualReview,
+  });
+
+  rejectClassification(new Error("Late classifier failure"));
+  await setImmediate();
+});
+
+test("returns manual review before a valid classifier response scheduled at 450 ms", async (t) => {
+  const output = JSON.stringify({ topic: "other", draft: readyDraft });
+  const customServer = createTriageServer(() => delay(450, output));
+  await listen(customServer);
+  t.after(() => close(customServer));
+
+  assert.deepEqual(await postBody('{"text":"slow but valid"}', customServer), {
+    status: 200,
+    body: manualReview,
+  });
 });
 
 test("validates the model object and only returns documented fields", async (t) => {
